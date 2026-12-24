@@ -118,8 +118,8 @@ def extract_deb(blob: bytes, destination: str) -> None:
         archive.extractall(destination, filter="data")
 
 
-def elf_dynamic_info(blob: bytes) -> tuple[list[str], int | None, int, int]:
-    """Return (neededs, runpath_tag_offset, strtab_file_offset, sections)."""
+def elf_dynamic_info(blob: bytes) -> tuple[list[str], int | None, int, int, int | None]:
+    """Return (neededs, runpath_tag_offset, strtab_file_offset, strtab_index, soname_offset)."""
     if blob[:4] != b"\x7fELF" or blob[4] != 2 or blob[5] != 1:
         raise ValueError("expected a little-endian ELF64 file")
     shoff = struct.unpack_from("<Q", blob, 40)[0]
@@ -135,6 +135,7 @@ def elf_dynamic_info(blob: bytes) -> tuple[list[str], int | None, int, int]:
 
     neededs: list[str] = []
     runpath_value_offset: int | None = None
+    soname_value_offset: int | None = None
     strtab_index: int | None = None
     for section in sections:
         if section[1] != 6:  # SHT_DYNAMIC
@@ -147,12 +148,14 @@ def elf_dynamic_info(blob: bytes) -> tuple[list[str], int | None, int, int]:
                 break
             if tag == 1:  # DT_NEEDED
                 neededs.append(read_string(strtab_index, value))
+            elif tag == 14:  # DT_SONAME
+                soname_value_offset = value
             elif tag in (15, 29):  # DT_RPATH / DT_RUNPATH
                 runpath_value_offset = value
     if strtab_index is None:
         raise ValueError("ELF has no dynamic section")
     strtab_offset = sections[strtab_index][4]
-    return neededs, runpath_value_offset, strtab_offset, strtab_index
+    return neededs, runpath_value_offset, strtab_offset, strtab_index, soname_value_offset
 
 
 def rewrite_cstring(buffer: bytearray, start: int, old: str, new: str) -> None:
@@ -170,7 +173,10 @@ def flatten_soname(name: str) -> str:
 def patch_elf(path: str, keep_neededs: set[str], log: list[str]) -> None:
     original = bytearray(open(path, "rb").read())
     patched = bytearray(original)
-    neededs, runpath_value, strtab_offset, strtab_index = elf_dynamic_info(original)
+    neededs, runpath_value, strtab_offset, strtab_index, soname_value = elf_dynamic_info(original)
+    shoff = struct.unpack_from("<Q", original, 40)[0]
+    shentsize, shnum = struct.unpack_from("<HH", original, 58)
+    sections = [struct.unpack_from("<IIQQQQIIQQ", original, shoff + i * shentsize) for i in range(shnum)]
 
     for needed in neededs:
         if needed in SYSTEM_LIBS:
@@ -179,10 +185,6 @@ def patch_elf(path: str, keep_neededs: set[str], log: list[str]) -> None:
         if target not in keep_neededs:
             raise ValueError(f"{os.path.basename(path)} needs {needed} which was not staged")
         if target != needed:
-            # Locate the string offset through the dynamic section again.
-            shoff = struct.unpack_from("<Q", original, 40)[0]
-            shentsize, shnum = struct.unpack_from("<HH", original, 58)
-            sections = [struct.unpack_from("<IIQQQQIIQQ", original, shoff + i * shentsize) for i in range(shnum)]
             for section in sections:
                 if section[1] != 6:
                     continue
@@ -196,6 +198,34 @@ def patch_elf(path: str, keep_neededs: set[str], log: list[str]) -> None:
                         if original[base:end].decode("utf-8", errors="replace") == needed:
                             rewrite_cstring(patched, base, needed, target)
                             break
+
+    if soname_value is not None:
+        base = strtab_offset + soname_value
+        end = original.index(b"\x00", base)
+        old = original[base:end].decode("utf-8", errors="replace")
+        target = flatten_soname(old)
+        if target != old:
+            rewrite_cstring(patched, base, old, target)
+            log.append(f"soname {os.path.basename(path)}: {old!r} -> {target!r}")
+
+    for section in sections:
+        if section[1] != 0x6FFFFFFE:  # SHT_GNU_VERNEED
+            continue
+        table_index = section[6]
+        table_offset = sections[table_index][4]
+        offset = 0
+        while offset < section[5]:
+            _ver, _cnt, file_offset, _aux, next_offset = struct.unpack_from("<HHIII", original, section[4] + offset)
+            base = table_offset + file_offset
+            end = original.index(b"\x00", base)
+            old = original[base:end].decode("utf-8", errors="replace")
+            target = flatten_soname(old)
+            if target != old:
+                rewrite_cstring(patched, base, old, target)
+                log.append(f"verneed {os.path.basename(path)}: {old!r} -> {target!r}")
+            if next_offset == 0:
+                break
+            offset += next_offset
 
     if runpath_value is not None:
         base = strtab_offset + runpath_value
@@ -258,7 +288,7 @@ def main() -> int:
         kept_needed: set[str] = set()
 
         def add_dependencies(binary_path: str, label: str) -> None:
-            neededs, _rp, _so, _si = elf_dynamic_info(open(binary_path, "rb").read())
+            neededs, _rp, _so, _si, _sn = elf_dynamic_info(open(binary_path, "rb").read())
             for needed in neededs:
                 if needed in SYSTEM_LIBS:
                     continue
