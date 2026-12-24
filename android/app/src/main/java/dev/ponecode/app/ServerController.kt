@@ -1,6 +1,7 @@
 package dev.ponecode.app
 
 import android.content.Context
+import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -250,6 +251,7 @@ object ServerController {
     private fun log(line: String) {
         val trimmed = line.trimEnd()
         if (trimmed.isEmpty()) return
+        Log.i("Ponecode", trimmed)
         _state.update { current ->
             val next = (current.logs + trimmed).takeLast(300)
             current.copy(logs = next)
