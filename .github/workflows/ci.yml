@@ -1,0 +1,107 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  server-smoke:
+    name: server smoke (Node 24, Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install server dependencies
+        working-directory: server
+        run: npm install --no-audit --no-fund
+      - name: Boot server and probe /api/info
+        working-directory: server
+        env:
+          PONECODE_HOST: 127.0.0.1
+          PONECODE_PORT: "4096"
+          OPENCODE_PASSWORD: ci-smoke-password
+        run: |
+          set -euo pipefail
+          node src/main.mjs > server.log 2>&1 &
+          server_pid=$!
+          ok=0
+          for i in $(seq 1 90); do
+            if ! kill -0 "$server_pid" 2>/dev/null; then
+              echo "server exited early"
+              break
+            fi
+            status=$(curl -s -o info.json -w '%{http_code}' -u opencode:ci-smoke-password http://127.0.0.1:4096/api/info || true)
+            if [ "$status" = "200" ]; then
+              ok=1
+              break
+            fi
+            sleep 1
+          done
+          echo "--- server.log ---"
+          cat server.log || true
+          if [ "$ok" != "1" ]; then
+            echo "server did not become ready"
+            exit 1
+          fi
+          echo "--- /api/info ---"
+          cat info.json
+          echo
+          node -e "const info=require('./info.json'); if(!info.version) process.exit(1); console.log('ready version', info.version)"
+          code=$(curl -s -o session.json -w '%{http_code}' -u opencode:ci-smoke-password -H 'content-type: application/json' -d '{"title":"ci smoke"}' http://127.0.0.1:4096/api/session)
+          echo "session create HTTP $code"
+          cat session.json || true
+          echo
+          test "$code" = "200"
+          kill "$server_pid" 2>/dev/null || true
+          wait "$server_pid" 2>/dev/null || true
+      - name: Upload server log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-log
+          path: server/server.log
+
+  android-build:
+    name: android debug apk
+    needs: server-smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install server dependencies
+        working-directory: server
+        run: npm install --no-audit --no-fund
+      - name: Stage server bundle as APK asset
+        run: |
+          set -euo pipefail
+          mkdir -p android/app/src/main/assets
+          cd server
+          zip -qr ../android/app/src/main/assets/server.zip package.json src node_modules
+          ls -lh ../android/app/src/main/assets/server.zip
+      - name: Stage Termux Node runtime as JNI libs (arm64-v8a)
+        run: |
+          set -euo pipefail
+          python scripts/prepare_termux_node.py --abi arm64-v8a --out android/app/src/main/jniLibs/arm64-v8a
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Assemble debug APK
+        run: gradle -p android assembleDebug --no-daemon --stacktrace
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ponecode-debug-apk
+          path: android/app/build/outputs/apk/debug/*.apk
