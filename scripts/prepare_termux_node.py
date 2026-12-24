@@ -235,13 +235,9 @@ def main() -> int:
             open(local_deb, "wb").write(blob)
             extract_deb(blob, os.path.join(extract_root, name))
 
-        prefix_path = os.path.join(extract_root, "*", "data", "data", "com.termux", "files", "usr")
-        import glob
-
-        usr_dirs = glob.glob(prefix_path)
-        if not usr_dirs:
-            raise RuntimeError("could not locate extracted Termux prefix")
-        usr = usr_dirs[0]
+        usr = os.path.join(extract_root, "nodejs-lts", "data", "data", "com.termux", "files", "usr")
+        if not os.path.isdir(usr):
+            raise RuntimeError("could not locate extracted Termux prefix for nodejs-lts")
         node_binary = os.path.join(usr, "bin", "node")
         if not os.path.isfile(node_binary):
             raise RuntimeError("node binary missing from nodejs-lts package")
