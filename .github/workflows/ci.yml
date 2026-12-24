@@ -23,7 +23,7 @@ jobs:
         env:
           PONECODE_HOST: 127.0.0.1
           PONECODE_PORT: "4096"
-          OPENCODE_PASSWORD: ci-smoke-password
+          PONECODE_PASSWORD: ci-smoke-password
         run: |
           set -euo pipefail
           node src/main.mjs > server.log 2>&1 &

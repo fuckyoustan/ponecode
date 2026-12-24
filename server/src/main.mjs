@@ -7,7 +7,7 @@ import { HttpServer } from "effect/http"
 import { randomBytes } from "node:crypto"
 import path from "node:path"
 
-const program = Effect.gen(function* () {
+const program = Effect.scoped(Effect.gen(function* () {
   const global = yield* Global.Service
   const password = process.env.PONECODE_PASSWORD || randomBytes(24).toString("base64url")
   const hostname = process.env.PONECODE_HOST || "127.0.0.1"
@@ -38,7 +38,7 @@ const program = Effect.gen(function* () {
   const url = HttpServer.formatAddress(server.address)
   console.log("PONECODE_READY " + JSON.stringify({ url }))
   yield* Effect.never
-})
+}))
 
 program
   .pipe(Effect.provide(LayerNode.compile(LayerNode.group([Global.node, AppProcess.node]))))
