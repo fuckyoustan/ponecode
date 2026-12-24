@@ -243,11 +243,15 @@ def main() -> int:
             raise RuntimeError("node binary missing from nodejs-lts package")
 
         libraries: dict[str, str] = {}
-        for root, _dirs, files in os.walk(os.path.join(usr, "lib")):
-            for filename in files:
-                full = os.path.join(root, filename)
-                if os.path.isfile(full) and re.match(r"^lib.+\.so(?:\.\d+)*$", filename):
-                    libraries[filename] = full
+        for package_name in sorted(os.listdir(extract_root)):
+            lib_dir = os.path.join(extract_root, package_name, "data", "data", "com.termux", "files", "usr", "lib")
+            if not os.path.isdir(lib_dir):
+                continue
+            for root, _dirs, files in os.walk(lib_dir):
+                for filename in files:
+                    full = os.path.join(root, filename)
+                    if os.path.isfile(full) and re.match(r"^lib.+\.so(?:\.\d+)*$", filename):
+                        libraries.setdefault(filename, full)
 
         staged: dict[str, str] = {}
         pending = ["libnode.so"]
