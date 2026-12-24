@@ -18,6 +18,7 @@ Reading this as: a compact local AI chat tool for developers on Android, in a pa
 - Send is disabled with a distinct border fill and label while the server is not ready or a reply is pending.
 - Status is written out (`server lokal: ...`) so state never depends on the colored square alone.
 - Log and Settings use standard dialogs with text close actions; the log dialog scrolls and follows the newest line.
+- Settings groups model and agent choices before the API key, then puts `Konfigurasi OpenCode` behind a divider because importing a file replaces server config instead of editing one field. Picker dialogs show loading, empty, and error states with `Muat ulang`; the selected agent is marked `Dipilih` in text so color is never the only signal.
 - Touch targets use at least 44dp height for text actions and 56dp for the input and send row.
 
 ## Explicitly not used

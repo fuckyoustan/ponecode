@@ -56,6 +56,21 @@ jobs:
           cat session.json || true
           echo
           test "$code" = "200"
+          for endpoint in model agent; do
+            listed=0
+            for _ in $(seq 1 20); do
+              http=$(curl -s -o "$endpoint.json" -w '%{http_code}' -u opencode:ci-smoke-password "http://127.0.0.1:4096/api/$endpoint" || true)
+              if [ "$http" = "200" ] && node -e "const list=require('./$endpoint.json').data; if(!Array.isArray(list)||list.length===0) process.exit(1)"; then
+                listed=1
+                break
+              fi
+              sleep 0.5
+            done
+            echo "/api/$endpoint HTTP $http"
+            test "$listed" = "1"
+            node -e "const list=require('./$endpoint.json').data; console.log('$endpoint count', list.length)"
+          done
+          node -e "const list=require('./agent.json').data; if(!list.some(a=>a.id==='build'||a.id==='plan')) process.exit(1); console.log('primary agents listed')"
           kill "$server_pid" 2>/dev/null || true
           wait "$server_pid" 2>/dev/null || true
       - name: Upload server log
@@ -99,8 +114,8 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
-      - name: Assemble debug APK
-        run: gradle -p android assembleDebug --no-daemon --stacktrace
+      - name: Run unit tests and assemble debug APK
+        run: gradle -p android testDebugUnitTest assembleDebug --no-daemon --stacktrace
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:

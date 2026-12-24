@@ -13,6 +13,10 @@ class OpenCodeClient(private val port: Int, private val password: String) {
 
     data class Batch(val messages: List<ChatMessage>, val done: Boolean, val error: String?)
 
+    data class ModelOption(val ref: String, val name: String, val providerID: String)
+
+    data class AgentOption(val id: String, val name: String, val description: String, val mode: String)
+
     private val baseUrl = "http://127.0.0.1:$port"
 
     fun isReady(): Boolean {
@@ -20,18 +24,52 @@ class OpenCodeClient(private val port: Int, private val password: String) {
         return code == 200
     }
 
-    fun createSession(modelRef: String?): String {
+    fun fetchModels(): List<ModelOption> {
+        val (code, body) = request("GET", "/api/model", null, 15000)
+        if (code !in 200..299) throw IOException(errorMessage(code, body))
+        val array = JSONObject(body).optJSONArray("data") ?: JSONArray()
+        val models = LinkedHashMap<String, ModelOption>()
+        for (index in 0 until array.length()) {
+            val item = array.optJSONObject(index) ?: continue
+            if (item.has("enabled") && !item.optBoolean("enabled", true)) continue
+            val id = item.optString("id").trim()
+            val providerID = item.optString("providerID").trim()
+            if (id.isEmpty() || providerID.isEmpty()) continue
+            val name = item.optString("name").trim().ifEmpty { id }
+            val ref = "$providerID/$id"
+            if (!models.containsKey(ref)) models[ref] = ModelOption(ref, name, providerID)
+        }
+        return models.values.toList()
+    }
+
+    fun fetchAgents(): List<AgentOption> {
+        val (code, body) = request("GET", "/api/agent", null, 15000)
+        if (code !in 200..299) throw IOException(errorMessage(code, body))
+        val array = JSONObject(body).optJSONArray("data") ?: JSONArray()
+        val agents = ArrayList<AgentOption>()
+        for (index in 0 until array.length()) {
+            val item = array.optJSONObject(index) ?: continue
+            if (item.optBoolean("hidden", false)) continue
+            val id = item.optString("id").trim()
+            val mode = item.optString("mode").trim()
+            if (id.isEmpty() || (mode != "primary" && mode != "all")) continue
+            val name = item.optString("name").trim().ifEmpty { id }
+            agents.add(AgentOption(id, name, item.optString("description").trim(), mode))
+        }
+        return agents.sortedWith(
+            compareBy<AgentOption>({ if (it.mode == "primary") 0 else 1 }, { it.name.lowercase() }, { it.id }),
+        )
+    }
+
+    fun createSession(modelRef: String?, agentId: String?): String {
         val payload = JSONObject().put("title", "Ponecode")
         if (!modelRef.isNullOrBlank()) {
-            val slash = modelRef.indexOf('/')
-            if (slash > 0 && slash < modelRef.length - 1) {
-                val provider = modelRef.substring(0, slash).trim()
-                val model = modelRef.substring(slash + 1).trim()
-                payload.put("model", JSONObject().put("providerID", provider).put("id", model))
-            } else {
-                throw IllegalArgumentException("Referensi model harus berbentuk provider/model")
-            }
+            val parsed = ModelRef.parse(modelRef)
+            val model = JSONObject().put("providerID", parsed.providerID).put("id", parsed.id)
+            if (parsed.variant != null) model.put("variant", parsed.variant)
+            payload.put("model", model)
         }
+        if (!agentId.isNullOrBlank()) payload.put("agent", agentId.trim())
         val (code, body) = request("POST", "/api/session", payload.toString())
         if (code !in 200..299) throw IOException(errorMessage(code, body))
         val data = JSONObject(body).optJSONObject("data")

@@ -1,7 +1,10 @@
 package dev.ponecode.app
 
 import android.content.Context
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -64,6 +67,7 @@ fun PonecodeApp() {
     val server by ServerController.state.collectAsState()
     val prefs = remember { context.getSharedPreferences("ponecode", Context.MODE_PRIVATE) }
     var modelRef by remember { mutableStateOf(prefs.getString("model", "").orEmpty()) }
+    var agentId by remember { mutableStateOf(prefs.getString("agent", "").orEmpty()) }
     var apiKey by remember { mutableStateOf(prefs.getString("api_key", "").orEmpty()) }
     var settingsOpen by remember { mutableStateOf(false) }
     var logOpen by remember { mutableStateOf(false) }
@@ -72,14 +76,62 @@ fun PonecodeApp() {
     var sessionId by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var chatError by remember { mutableStateOf<String?>(null) }
+    var models by remember { mutableStateOf(listOf<OpenCodeClient.ModelOption>()) }
+    var agents by remember { mutableStateOf(listOf<OpenCodeClient.AgentOption>()) }
+    var optionsLoading by remember { mutableStateOf(false) }
+    var optionsError by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
 
     val canSend = server.phase == ServerController.Phase.RUNNING && !busy && input.isNotBlank()
+
+    fun refreshOptions() {
+        if (server.phase != ServerController.Phase.RUNNING) {
+            optionsError = "Daftar model dan agen tersedia setelah server siap."
+            return
+        }
+        if (optionsLoading) return
+        optionsLoading = true
+        optionsError = null
+        val client = OpenCodeClient(server.port, ServerController.password(context.applicationContext))
+        scope.launch {
+            var failure: String? = null
+            for (attempt in 0 until 12) {
+                var loadedModels = models
+                var loadedAgents = agents
+                var modelFailure: String? = null
+                var agentFailure: String? = null
+                try {
+                    loadedModels = withContext(Dispatchers.IO) { client.fetchModels() }
+                } catch (error: Exception) {
+                    modelFailure = "Model gagal dimuat: ${error.message ?: error.javaClass.simpleName}"
+                }
+                try {
+                    loadedAgents = withContext(Dispatchers.IO) { client.fetchAgents() }
+                } catch (error: Exception) {
+                    agentFailure = "Agen gagal dimuat: ${error.message ?: error.javaClass.simpleName}"
+                }
+                models = loadedModels
+                agents = loadedAgents
+                failure = listOfNotNull(modelFailure, agentFailure).joinToString(" ").ifBlank { null }
+                if (loadedModels.isNotEmpty() && loadedAgents.isNotEmpty()) break
+                if (attempt < 11) delay(500)
+            }
+            optionsError = failure
+            optionsLoading = false
+        }
+    }
+
+    LaunchedEffect(settingsOpen, server.phase) {
+        if (settingsOpen && server.phase == ServerController.Phase.RUNNING) {
+            refreshOptions()
+        }
+    }
 
     fun sendMessage() {
         val text = input.trim()
         if (text.isEmpty() || busy || server.phase != ServerController.Phase.RUNNING) return
         val modelAtSend = modelRef.trim()
+        val agentAtSend = agentId.trim()
         val port = server.port
         input = ""
         chatError = null
@@ -89,7 +141,7 @@ fun PonecodeApp() {
             try {
                 val client = OpenCodeClient(port, ServerController.password(context))
                 val targetId: String = sessionId ?: withContext(Dispatchers.IO) {
-                    client.createSession(modelAtSend.ifBlank { null })
+                    client.createSession(modelAtSend.ifBlank { null }, agentAtSend.ifBlank { null })
                 }.also { sessionId = it }
                 withContext(Dispatchers.IO) { client.prompt(targetId, text) }
                 var completed = false
@@ -176,14 +228,42 @@ fun PonecodeApp() {
     if (settingsOpen) {
         SettingsDialog(
             currentModel = modelRef,
+            currentAgent = agentId,
             currentKey = apiKey,
+            models = models,
+            agents = agents,
+            optionsLoading = optionsLoading,
+            optionsError = optionsError,
+            optionsAvailable = server.phase == ServerController.Phase.RUNNING,
             busy = busy,
             onDismiss = { settingsOpen = false },
-            onClearChat = { startNewChat() },
-            onSave = { newModel, newKey ->
-                prefs.edit().putString("model", newModel).putString("api_key", newKey).apply()
+            onRefreshOptions = { refreshOptions() },
+            onSave = { newModel, newAgent, newKey ->
+                prefs.edit()
+                    .putString("model", newModel)
+                    .putString("agent", newAgent)
+                    .putString("api_key", newKey)
+                    .apply()
                 modelRef = newModel
+                agentId = newAgent
                 apiKey = newKey
+                settingsOpen = false
+                sessionId = null
+                messages = emptyList()
+                chatError = null
+                ServerController.restart(context.applicationContext)
+            },
+            onImported = { imported ->
+                val editor = prefs.edit()
+                if (imported.model != null) {
+                    editor.putString("model", imported.model)
+                    modelRef = imported.model
+                }
+                if (imported.agent != null) {
+                    editor.putString("agent", imported.agent)
+                    agentId = imported.agent
+                }
+                editor.apply()
                 settingsOpen = false
                 sessionId = null
                 messages = emptyList()
@@ -321,7 +401,7 @@ private fun EmptyState(
         if (!modelConfigured) {
             Spacer(Modifier.height(12.dp))
             Text(
-                text = "Model belum diatur. Buka Atur untuk mengisi referensi model dan API key.",
+                text = "Model belum diatur. Buka Atur untuk memilih model dan mengisi API key.",
                 style = MaterialTheme.typography.labelMedium,
                 color = PonecodeColors.Muted,
             )
@@ -557,36 +637,124 @@ private fun LogDialog(logs: List<String>, onDismiss: () -> Unit) {
 @Composable
 private fun SettingsDialog(
     currentModel: String,
+    currentAgent: String,
     currentKey: String,
+    models: List<OpenCodeClient.ModelOption>,
+    agents: List<OpenCodeClient.AgentOption>,
+    optionsLoading: Boolean,
+    optionsError: String?,
+    optionsAvailable: Boolean,
     busy: Boolean,
     onDismiss: () -> Unit,
-    onClearChat: () -> Unit,
-    onSave: (String, String) -> Unit,
+    onRefreshOptions: () -> Unit,
+    onSave: (String, String, String) -> Unit,
+    onImported: (ImportedConfig) -> Unit,
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var modelDraft by remember { mutableStateOf(currentModel) }
+    var agentDraft by remember { mutableStateOf(currentAgent) }
     var keyDraft by remember { mutableStateOf(currentKey) }
+    var modelPickerOpen by remember { mutableStateOf(false) }
+    var agentPickerOpen by remember { mutableStateOf(false) }
+    var importing by remember { mutableStateOf(false) }
+    var importError by remember { mutableStateOf<String?>(null) }
+    var saveError by remember { mutableStateOf<String?>(null) }
+    val locked = busy || importing
+
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            importing = true
+            importError = null
+            scope.launch {
+                val result = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val appContext = context.applicationContext
+                        val text = ConfigStore.readText(appContext, uri)
+                        val imported = ConfigImporter.parse(text)
+                        ConfigStore.save(appContext, imported.normalized)
+                        imported
+                    }
+                }
+                importing = false
+                result.onSuccess { onImported(it) }
+                result.onFailure { importError = it.message ?: "File JSON tidak bisa diimpor" }
+            }
+        }
+    }
+
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!importing) onDismiss() },
         containerColor = PonecodeColors.Surface,
         title = { Text(text = "Pengaturan", style = MaterialTheme.typography.titleLarge) },
         text = {
             Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                SectionLabel("Model")
+                Spacer(Modifier.height(4.dp))
                 OutlinedTextField(
                     value = modelDraft,
                     onValueChange = { modelDraft = it },
                     modifier = Modifier.fillMaxWidth(),
-                    enabled = !busy,
+                    enabled = !locked,
                     singleLine = true,
                     label = { Text("Referensi model") },
                     placeholder = { Text("anthropic/claude-sonnet-4-5") },
                     shape = RoundedCornerShape(12.dp),
                 )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(
+                        onClick = { modelPickerOpen = true },
+                        enabled = !locked && optionsAvailable,
+                        modifier = Modifier.heightIn(min = 44.dp),
+                        contentPadding = PaddingValues(horizontal = 0.dp, vertical = 0.dp),
+                    ) {
+                        Text(text = "Pilih model", style = MaterialTheme.typography.labelLarge)
+                    }
+                    if (!optionsAvailable) {
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Tersedia setelah server siap.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = PonecodeColors.Muted,
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+                SectionLabel("Agen")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = agentDraft.ifBlank { "Default server" },
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = PonecodeColors.Ink,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        onClick = { agentPickerOpen = true },
+                        enabled = !locked && optionsAvailable,
+                        modifier = Modifier.heightIn(min = 44.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    ) {
+                        Text(text = "Pilih agen", style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+                if (!optionsAvailable) {
+                    Text(
+                        text = "Daftar model dan agen tersedia setelah server siap.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = PonecodeColors.Muted,
+                    )
+                }
+
                 Spacer(Modifier.height(12.dp))
                 OutlinedTextField(
                     value = keyDraft,
                     onValueChange = { keyDraft = it },
                     modifier = Modifier.fillMaxWidth(),
-                    enabled = !busy,
+                    enabled = !locked,
                     singleLine = true,
                     label = { Text("API key") },
                     placeholder = { Text("sk-...") },
@@ -600,29 +768,334 @@ private fun SettingsDialog(
                     style = MaterialTheme.typography.labelSmall,
                     color = PonecodeColors.Muted,
                 )
-                Spacer(Modifier.height(6.dp))
+
+                Spacer(Modifier.height(14.dp))
+                HorizontalDivider(color = PonecodeColors.Border)
+                Spacer(Modifier.height(14.dp))
+                SectionLabel("Konfigurasi OpenCode")
+                Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "Menyimpan pengaturan memulai ulang server dan mengosongkan percakapan di layar.",
+                    text = "Impor file opencode.json atau .jsonc. Isi file menggantikan konfigurasi global server. Jika ada, model dan default_agent dipakai sebagai pilihan awal.",
                     style = MaterialTheme.typography.labelSmall,
                     color = PonecodeColors.Muted,
                 )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(
+                        onClick = { filePicker.launch(arrayOf("*/*")) },
+                        enabled = !locked,
+                        modifier = Modifier.heightIn(min = 44.dp),
+                        contentPadding = PaddingValues(horizontal = 0.dp, vertical = 0.dp),
+                    ) {
+                        Text(text = if (importing) "Membaca file..." else "Impor JSON", style = MaterialTheme.typography.labelLarge)
+                    }
+                    if (importing) {
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Menyimpan konfigurasi",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = PonecodeColors.Muted,
+                        )
+                    }
+                }
+                if (importError != null) {
+                    Text(
+                        text = importError ?: "",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = PonecodeColors.Error,
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "Menyimpan pengaturan atau mengimpor konfigurasi memulai ulang server dan mengosongkan percakapan di layar.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = PonecodeColors.Muted,
+                )
+                if (saveError != null) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = saveError ?: "",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = PonecodeColors.Error,
+                    )
+                }
             }
         },
         confirmButton = {
             TextButton(
                 onClick = {
-                    onClearChat()
-                    onSave(modelDraft.trim(), keyDraft.trim())
+                    val model = modelDraft.trim()
+                    val refError = if (model.isEmpty()) {
+                        null
+                    } else {
+                        runCatching { ModelRef.parse(model) }.exceptionOrNull()?.message
+                    }
+                    if (refError != null) {
+                        saveError = refError
+                    } else {
+                        saveError = null
+                        onSave(model, agentDraft.trim(), keyDraft.trim())
+                    }
                 },
-                enabled = !busy,
+                enabled = !locked,
             ) {
                 Text(text = "Simpan", style = MaterialTheme.typography.labelLarge)
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(onClick = onDismiss, enabled = !importing) {
                 Text(text = "Batal", style = MaterialTheme.typography.labelLarge)
             }
         },
     )
+
+    if (modelPickerOpen) {
+        ModelPickerDialog(
+            models = models,
+            loading = optionsLoading && models.isEmpty(),
+            error = if (models.isEmpty()) optionsError else null,
+            onRefresh = onRefreshOptions,
+            onSelect = {
+                modelDraft = it.ref
+                modelPickerOpen = false
+            },
+            onDismiss = { modelPickerOpen = false },
+        )
+    }
+    if (agentPickerOpen) {
+        AgentPickerDialog(
+            agents = agents,
+            selectedId = agentDraft,
+            loading = optionsLoading && agents.isEmpty(),
+            error = if (agents.isEmpty()) optionsError else null,
+            onRefresh = onRefreshOptions,
+            onSelect = {
+                agentDraft = it
+                agentPickerOpen = false
+            },
+            onDismiss = { agentPickerOpen = false },
+        )
+    }
+}
+
+@Composable
+private fun SectionLabel(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelSmall,
+        color = PonecodeColors.Muted,
+    )
+}
+
+@Composable
+private fun RefreshButton(onRefresh: () -> Unit) {
+    TextButton(
+        onClick = onRefresh,
+        modifier = Modifier.heightIn(min = 44.dp),
+        contentPadding = PaddingValues(horizontal = 0.dp, vertical = 0.dp),
+    ) {
+        Text(text = "Muat ulang", style = MaterialTheme.typography.labelLarge)
+    }
+}
+
+@Composable
+private fun ModelPickerDialog(
+    models: List<OpenCodeClient.ModelOption>,
+    loading: Boolean,
+    error: String?,
+    onRefresh: () -> Unit,
+    onSelect: (OpenCodeClient.ModelOption) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var query by remember { mutableStateOf("") }
+    val filtered = remember(models, query) {
+        val needle = query.trim().lowercase()
+        if (needle.isEmpty()) {
+            models
+        } else {
+            models.filter {
+                it.name.lowercase().contains(needle) ||
+                    it.ref.lowercase().contains(needle) ||
+                    it.providerID.lowercase().contains(needle)
+            }
+        }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = PonecodeColors.Surface,
+        title = { Text(text = "Pilih model", style = MaterialTheme.typography.titleLarge) },
+        text = {
+            Column {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    label = { Text("Cari model") },
+                    placeholder = { Text("nama atau provider") },
+                    shape = RoundedCornerShape(12.dp),
+                )
+                Spacer(Modifier.height(8.dp))
+                when {
+                    loading -> Text(
+                        text = "Memuat daftar model...",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = PonecodeColors.Muted,
+                    )
+                    error != null -> {
+                        Text(
+                            text = error,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = PonecodeColors.Error,
+                        )
+                        RefreshButton(onRefresh)
+                    }
+                    models.isEmpty() -> {
+                        Text(
+                            text = "Server tidak mengembalikan model.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = PonecodeColors.Muted,
+                        )
+                        RefreshButton(onRefresh)
+                    }
+                    filtered.isEmpty() -> Text(
+                        text = "Tidak ada model yang cocok dengan \"$query\".",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = PonecodeColors.Muted,
+                    )
+                    else -> LazyColumn(modifier = Modifier.heightIn(max = 320.dp)) {
+                        items(filtered, key = { it.ref }) { option ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onSelect(option) }
+                                    .padding(vertical = 10.dp),
+                            ) {
+                                Text(
+                                    text = option.name,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = PonecodeColors.Ink,
+                                )
+                                Text(
+                                    text = option.ref,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = PonecodeColors.Muted,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(text = "Tutup", style = MaterialTheme.typography.labelLarge)
+            }
+        },
+    )
+}
+
+@Composable
+private fun AgentPickerDialog(
+    agents: List<OpenCodeClient.AgentOption>,
+    selectedId: String,
+    loading: Boolean,
+    error: String?,
+    onRefresh: () -> Unit,
+    onSelect: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = PonecodeColors.Surface,
+        title = { Text(text = "Pilih agen", style = MaterialTheme.typography.titleLarge) },
+        text = {
+            when {
+                loading -> Text(
+                    text = "Memuat daftar agen...",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = PonecodeColors.Muted,
+                )
+                error != null -> Column {
+                    Text(
+                        text = error,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = PonecodeColors.Error,
+                    )
+                    RefreshButton(onRefresh)
+                }
+                else -> LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
+                    item(key = "default") {
+                        AgentRow(
+                            name = "Default server",
+                            detail = "Ikuti default_agent dari konfigurasi atau bawaan OpenCode",
+                            selected = selectedId.isBlank(),
+                            onClick = { onSelect("") },
+                        )
+                    }
+                    if (agents.isEmpty()) {
+                        item(key = "no-agents") {
+                            Text(
+                                text = "Server tidak mengembalikan agen utama.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = PonecodeColors.Muted,
+                            )
+                        }
+                    }
+                    items(agents, key = { it.id }) { agent ->
+                        AgentRow(
+                            name = agent.name,
+                            detail = buildString {
+                                append(agent.id)
+                                append(" · ")
+                                append(if (agent.mode == "primary") "agen utama" else "utama dan subagen")
+                                if (agent.description.isNotBlank()) {
+                                    append(" · ")
+                                    append(agent.description)
+                                }
+                            },
+                            selected = agent.id == selectedId,
+                            onClick = { onSelect(agent.id) },
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(text = "Tutup", style = MaterialTheme.typography.labelLarge)
+            }
+        },
+    )
+}
+
+@Composable
+private fun AgentRow(name: String, detail: String, selected: Boolean, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(vertical = 10.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = name,
+                style = MaterialTheme.typography.bodyLarge,
+                color = PonecodeColors.Ink,
+            )
+            Text(
+                text = detail,
+                style = MaterialTheme.typography.labelSmall,
+                color = PonecodeColors.Muted,
+            )
+        }
+        if (selected) {
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = "Dipilih",
+                style = MaterialTheme.typography.labelSmall,
+                color = PonecodeColors.Accent,
+            )
+        }
+    }
 }
