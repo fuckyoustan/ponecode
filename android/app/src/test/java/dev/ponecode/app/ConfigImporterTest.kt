@@ -106,4 +106,125 @@ class ConfigImporterTest {
     fun rejectsEmptyVariant() {
         ConfigImporter.parse("""{"model":{"providerID":"openai","model":"gpt-5","variant":" "}}""")
     }
+
+    @Test
+    fun readsLegacyProviderKeyForImportedModel() {
+        val imported = ConfigImporter.parse(
+            """{"model":"openai/gpt-5","provider":{"openai":{"options":{"apiKey":"sk-openai"}}}}""",
+        )
+        assertEquals("sk-openai", imported.apiKey)
+        assertEquals("openai", imported.apiKeyProvider)
+    }
+
+    @Test
+    fun readsNativeProviderKeyForImportedModel() {
+        val imported = ConfigImporter.parse(
+            """{"model":"anthropic/claude-sonnet-4-5","providers":{"anthropic":{"settings":{"apiKey":"sk-ant"}}}}""",
+        )
+        assertEquals("sk-ant", imported.apiKey)
+        assertEquals("anthropic", imported.apiKeyProvider)
+    }
+
+    @Test
+    fun prefersNativeKeyWhenBothShapesExist() {
+        val imported = ConfigImporter.parse(
+            """{"model":"openai/gpt-5","provider":{"openai":{"options":{"apiKey":"sk-legacy"}}},"providers":{"openai":{"settings":{"apiKey":"sk-native"}}}}""",
+        )
+        assertEquals("sk-native", imported.apiKey)
+    }
+
+    @Test
+    fun selectsKeyMatchingImportedModelProvider() {
+        val imported = ConfigImporter.parse(
+            """{"model":"openai/gpt-5","provider":{"openai":{"options":{"apiKey":"sk-openai"}},"anthropic":{"options":{"apiKey":"sk-ant"}}}}""",
+        )
+        assertEquals("sk-openai", imported.apiKey)
+        assertEquals("openai", imported.apiKeyProvider)
+    }
+
+    @Test
+    fun usesOnlyProviderKeyWhenConfigHasNoModel() {
+        val imported = ConfigImporter.parse(
+            """{"providers":{"google":{"settings":{"apiKey":"sk-google"}}}}""",
+        )
+        assertEquals("sk-google", imported.apiKey)
+        assertEquals("google", imported.apiKeyProvider)
+    }
+
+    @Test
+    fun ignoresAmbiguousProviderKeysWhenConfigHasNoModel() {
+        val imported = ConfigImporter.parse(
+            """{"provider":{"openai":{"options":{"apiKey":"sk-openai"}},"anthropic":{"options":{"apiKey":"sk-ant"}}}}""",
+        )
+        assertNull(imported.apiKey)
+        assertNull(imported.apiKeyProvider)
+    }
+
+    @Test
+    fun writesLegacyProviderOptionsAndPreservesOtherFields() {
+        val info = ConfigImporter.parseObject("""{"model":"openai/gpt-5","theme":"dark"}""")
+        val updated = ConfigImporter.withProviderKey(info, "openai", " sk-new ")
+        assertEquals(
+            "sk-new",
+            updated.getJSONObject("provider").getJSONObject("openai").getJSONObject("options").getString("apiKey"),
+        )
+        assertEquals("dark", updated.getString("theme"))
+        assertFalse(info.has("provider"))
+    }
+
+    @Test
+    fun writesNativeSettingsWhenFileUsesProviders() {
+        val info = ConfigImporter.parseObject(
+            """{"providers":{"anthropic":{"settings":{"baseURL":"https://example.test"}}}}""",
+        )
+        val updated = ConfigImporter.withProviderKey(info, "anthropic", "sk-ant")
+        val settings = updated.getJSONObject("providers").getJSONObject("anthropic").getJSONObject("settings")
+        assertEquals("sk-ant", settings.getString("apiKey"))
+        assertEquals("https://example.test", settings.getString("baseURL"))
+    }
+
+    @Test
+    fun createsNativeEntryWhenProvidersObjectExistsForAnotherProvider() {
+        val info = ConfigImporter.parseObject(
+            """{"providers":{"anthropic":{"settings":{"apiKey":"sk-ant"}}}}""",
+        )
+        val updated = ConfigImporter.withProviderKey(info, "openai", "sk-openai")
+        assertEquals(
+            "sk-openai",
+            updated.getJSONObject("providers").getJSONObject("openai").getJSONObject("settings").getString("apiKey"),
+        )
+        assertEquals(
+            "sk-ant",
+            updated.getJSONObject("providers").getJSONObject("anthropic").getJSONObject("settings").getString("apiKey"),
+        )
+    }
+
+    @Test
+    fun updatesBothExistingShapes() {
+        val info = ConfigImporter.parseObject(
+            """{"provider":{"openai":{"options":{"apiKey":"old"}}},"providers":{"openai":{"settings":{"apiKey":"old"}}}}""",
+        )
+        val updated = ConfigImporter.withProviderKey(info, "openai", "sk-new")
+        assertEquals(
+            "sk-new",
+            updated.getJSONObject("provider").getJSONObject("openai").getJSONObject("options").getString("apiKey"),
+        )
+        assertEquals(
+            "sk-new",
+            updated.getJSONObject("providers").getJSONObject("openai").getJSONObject("settings").getString("apiKey"),
+        )
+    }
+
+    @Test
+    fun clearsKeyOnlyForSelectedProvider() {
+        val info = ConfigImporter.parseObject(
+            """{"providers":{"openai":{"settings":{"apiKey":"sk-openai"}},"anthropic":{"settings":{"apiKey":"sk-ant"}}}}""",
+        )
+        val updated = ConfigImporter.withProviderKey(info, "openai", "  ")
+        assertFalse(updated.getJSONObject("providers").getJSONObject("openai").getJSONObject("settings").has("apiKey"))
+        assertEquals(
+            "sk-ant",
+            updated.getJSONObject("providers").getJSONObject("anthropic").getJSONObject("settings").getString("apiKey"),
+        )
+    }
 }

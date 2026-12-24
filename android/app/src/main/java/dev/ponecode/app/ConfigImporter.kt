@@ -7,24 +7,129 @@ data class ImportedConfig(
     val info: JSONObject,
     val model: String?,
     val agent: String?,
+    val apiKey: String?,
+    val apiKeyProvider: String?,
     val normalized: String,
 )
 
+data class ProviderKey(val providerID: String, val apiKey: String)
+
 object ConfigImporter {
-    fun parse(text: String): ImportedConfig {
+    fun parseObject(text: String): JSONObject {
         val stripped = stripTrailingCommas(stripComments(text.removePrefix("\uFEFF")))
         if (stripped.isBlank()) throw IllegalArgumentException("File JSON kosong")
-        val info = try {
+        return try {
             JSONObject(stripped)
         } catch (error: JSONException) {
             throw IllegalArgumentException("Isi file harus berupa objek JSON yang valid: ${error.message}", error)
         }
+    }
+
+    fun parse(text: String): ImportedConfig {
+        val info = parseObject(text)
+        val model = extractModel(info)
+        val providerID = model?.let { ModelRef.parse(it).providerID }
+        val selectedKey = selectProviderKey(info, providerID)
         return ImportedConfig(
             info = info,
-            model = extractModel(info),
+            model = model,
             agent = extractAgent(info),
+            apiKey = selectedKey?.apiKey,
+            apiKeyProvider = selectedKey?.providerID,
             normalized = info.toString(2),
         )
+    }
+
+    fun extractProviderKey(info: JSONObject, providerID: String): String? {
+        val provider = providerID.trim()
+        if (provider.isEmpty()) return null
+        return readProviderKey(info, provider)
+    }
+
+    fun extractSingleProviderKey(info: JSONObject): ProviderKey? {
+        val found = ArrayList<ProviderKey>()
+        for (providerID in providerIDs(info)) {
+            val key = readProviderKey(info, providerID) ?: continue
+            found.add(ProviderKey(providerID, key))
+        }
+        return if (found.size == 1) found[0] else null
+    }
+
+    fun withProviderKey(info: JSONObject, providerID: String, apiKey: String): JSONObject {
+        val provider = providerID.trim()
+        if (provider.isEmpty() || provider.contains('/') || provider.contains('#')) {
+            throw IllegalArgumentException("providerID tidak valid")
+        }
+        val normalizedKey = apiKey.trim()
+        val copy = JSONObject(info.toString())
+        val nativeSettings = copy.optJSONObject("providers")
+            ?.optJSONObject(provider)
+            ?.optJSONObject("settings")
+        val legacyOptions = copy.optJSONObject("provider")
+            ?.optJSONObject(provider)
+            ?.optJSONObject("options")
+
+        if (normalizedKey.isEmpty()) {
+            nativeSettings?.remove("apiKey")
+            legacyOptions?.remove("apiKey")
+            return copy
+        }
+
+        var written = false
+        if (nativeSettings != null) {
+            nativeSettings.put("apiKey", normalizedKey)
+            written = true
+        }
+        if (legacyOptions != null) {
+            legacyOptions.put("apiKey", normalizedKey)
+            written = true
+        }
+        if (!written) {
+            if (copy.optJSONObject("providers") != null) {
+                val providers = copy.getJSONObject("providers")
+                val entry = providers.optJSONObject(provider) ?: JSONObject().also { providers.put(provider, it) }
+                val settings = entry.optJSONObject("settings") ?: JSONObject().also { entry.put("settings", it) }
+                settings.put("apiKey", normalizedKey)
+            } else {
+                val providers = copy.optJSONObject("provider") ?: JSONObject().also { copy.put("provider", it) }
+                val entry = providers.optJSONObject(provider) ?: JSONObject().also { providers.put(provider, it) }
+                val options = entry.optJSONObject("options") ?: JSONObject().also { entry.put("options", it) }
+                options.put("apiKey", normalizedKey)
+            }
+        }
+        return copy
+    }
+
+    private fun selectProviderKey(info: JSONObject, providerID: String?): ProviderKey? {
+        if (providerID != null) {
+            val key = readProviderKey(info, providerID) ?: return null
+            return ProviderKey(providerID, key)
+        }
+        return extractSingleProviderKey(info)
+    }
+
+    private fun providerIDs(info: JSONObject): LinkedHashSet<String> {
+        val ids = LinkedHashSet<String>()
+        info.optJSONObject("providers")?.keys()?.forEach { if (it.isNotBlank()) ids.add(it) }
+        info.optJSONObject("provider")?.keys()?.forEach { if (it.isNotBlank()) ids.add(it) }
+        return ids
+    }
+
+    private fun readProviderKey(info: JSONObject, providerID: String): String? {
+        val nativeSettings = info.optJSONObject("providers")
+            ?.optJSONObject(providerID)
+            ?.optJSONObject("settings")
+        stringField(nativeSettings, "apiKey")?.let { return it }
+        val legacyOptions = info.optJSONObject("provider")
+            ?.optJSONObject(providerID)
+            ?.optJSONObject("options")
+        return stringField(legacyOptions, "apiKey")
+    }
+
+    private fun stringField(source: JSONObject?, key: String): String? {
+        if (source == null || !source.has(key) || source.isNull(key)) return null
+        val value = source.opt(key) as? String ?: return null
+        return value.trim().ifEmpty { null }
     }
 
     private fun extractModel(info: JSONObject): String? {

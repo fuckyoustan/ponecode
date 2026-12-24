@@ -78,8 +78,20 @@ object ServerController {
 
     private fun runServer(context: Context) {
         val prefs = context.getSharedPreferences("ponecode", Context.MODE_PRIVATE)
-        val apiKey = prefs.getString("api_key", "")?.trim().orEmpty()
+        val prefsKey = prefs.getString("api_key", "")?.trim().orEmpty()
         val model = prefs.getString("model", "")?.trim().orEmpty()
+        val configKey = runCatching {
+            val provider = if (model.isBlank()) {
+                null
+            } else {
+                runCatching { ModelRef.parse(model).providerID }.getOrNull()
+            }
+            ConfigStore.readProviderKey(context.applicationContext, provider)
+        }.getOrNull()
+        val apiKey = configKey ?: prefsKey
+        if (configKey != null && configKey != prefsKey) {
+            prefs.edit().putString("api_key", configKey).apply()
+        }
         val secret = password(context)
 
         try {

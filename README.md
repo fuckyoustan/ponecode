@@ -8,8 +8,8 @@ Native Android chat client for a local OpenCode server. The app carries its own 
 2. The GitHub Actions workflow installs those npm packages and packs them into `server.zip`.
 3. The same workflow downloads a Termux Node.js LTS runtime (Node 24), repackages its ELF binary and shared libraries into `jniLibs`, and builds the Android app.
 4. On first launch the app extracts `server.zip` into its private files directory, starts the bundled Node runtime, and connects to `http://127.0.0.1:4096`.
-5. The Compose UI creates a session, sends prompts, polls messages, and renders the reply. Model, agent, and API key settings are stored in app preferences. The API key is passed to the server process as a provider environment variable; model and agent are sent when a session is created.
-6. Under `Atur`, `Pilih model` and `Pilih agen` list choices from the running server (`GET /api/model` and `GET /api/agent`). `Impor JSON` reads an `opencode.json` or `opencode.jsonc` file, validates it, saves it as the server's global config at `home/.config/opencode/opencode.json`, takes `model` and `default_agent` from the file when present, and restarts the server. API keys are not part of `opencode.json`; fill the API key field separately.
+5. The Compose UI creates a session, sends prompts, polls messages, and renders the reply. Model and agent are stored in app preferences and sent when a session is created. The API key is read from and written to the global `opencode.json` under the selected model's provider, with app preferences kept as a fallback and the key still passed to the server process as a provider environment variable.
+6. Under `Atur`, `Pilih model` and `Pilih agen` list choices from the running server (`GET /api/model` and `GET /api/agent`). `Impor JSON` reads an `opencode.json` or `opencode.jsonc` file, validates it, saves it as the server's global config at `home/.config/opencode/opencode.json`, takes `model`, `default_agent`, and the API key for the imported model's provider from the file when present, and restarts the server. The API key field loads the key for the selected provider from `opencode.json` and saves edits back to the same file.
 
 ## Repository layout
 
@@ -35,9 +35,9 @@ The workflow runs on every push to `main`:
 - The app must stay in the foreground for the embedded server to keep running.
 - Native terminals (PTY) and file watchers are disabled in this prototype.
 - Chat replies need a valid model reference and matching provider API key, entered or imported under `Atur`.
-- `Impor JSON` replaces the global `opencode.json` (or `.jsonc`) file and deletes any existing `.jsonc` copy. The file must be a JSON object; JSONC comments and trailing commas are accepted. Imported provider credentials are not read by the app, and only `model` and `default_agent` are copied into app preferences.
+- `Impor JSON` replaces the global `opencode.json` (or `.jsonc`) file and deletes any existing `.jsonc` copy. The file must be a JSON object; JSONC comments and trailing commas are accepted. Imported `model`, `default_agent`, and the API key for the imported model's provider (or the only provider key when no model is set) are loaded into the app; keys for other providers stay in the file.
 - Model and agent lists come from the running server. If the provider has no models or the server is not ready, the lists are empty and the manual model field remains available.
-- The API key is stored in ordinary app preferences, not a hardware-backed keystore.
+- API keys are stored in plaintext in the app-private `opencode.json` and mirrored in ordinary app preferences, not a hardware-backed keystore.
 
 ## Design notes
 

@@ -66,9 +66,20 @@ fun PonecodeApp() {
     val context = LocalContext.current
     val server by ServerController.state.collectAsState()
     val prefs = remember { context.getSharedPreferences("ponecode", Context.MODE_PRIVATE) }
-    var modelRef by remember { mutableStateOf(prefs.getString("model", "").orEmpty()) }
+    val initialModel = remember { prefs.getString("model", "").orEmpty() }
+    val initialConfigKey = remember {
+        runCatching {
+            val provider = if (initialModel.isBlank()) {
+                null
+            } else {
+                runCatching { ModelRef.parse(initialModel).providerID }.getOrNull()
+            }
+            ConfigStore.readProviderKey(context.applicationContext, provider)
+        }.getOrNull()
+    }
+    var modelRef by remember { mutableStateOf(initialModel) }
     var agentId by remember { mutableStateOf(prefs.getString("agent", "").orEmpty()) }
-    var apiKey by remember { mutableStateOf(prefs.getString("api_key", "").orEmpty()) }
+    var apiKey by remember { mutableStateOf(initialConfigKey ?: prefs.getString("api_key", "").orEmpty()) }
     var settingsOpen by remember { mutableStateOf(false) }
     var logOpen by remember { mutableStateOf(false) }
     var messages by remember { mutableStateOf(listOf<OpenCodeClient.ChatMessage>()) }
@@ -254,14 +265,26 @@ fun PonecodeApp() {
                 ServerController.restart(context.applicationContext)
             },
             onImported = { imported ->
+                val previousProvider = runCatching { ModelRef.parse(modelRef).providerID }.getOrNull()
+                val importedModel = imported.model
                 val editor = prefs.edit()
-                if (imported.model != null) {
-                    editor.putString("model", imported.model)
-                    modelRef = imported.model
+                if (importedModel != null) {
+                    editor.putString("model", importedModel)
+                    modelRef = importedModel
                 }
                 if (imported.agent != null) {
                     editor.putString("agent", imported.agent)
                     agentId = imported.agent
+                }
+                if (imported.apiKey != null) {
+                    editor.putString("api_key", imported.apiKey)
+                    apiKey = imported.apiKey
+                } else if (importedModel != null) {
+                    val nextProvider = runCatching { ModelRef.parse(importedModel).providerID }.getOrNull()
+                    if (nextProvider != previousProvider) {
+                        editor.remove("api_key")
+                        apiKey = ""
+                    }
                 }
                 editor.apply()
                 settingsOpen = false
@@ -658,9 +681,23 @@ private fun SettingsDialog(
     var modelPickerOpen by remember { mutableStateOf(false) }
     var agentPickerOpen by remember { mutableStateOf(false) }
     var importing by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
     var importError by remember { mutableStateOf<String?>(null) }
     var saveError by remember { mutableStateOf<String?>(null) }
-    val locked = busy || importing
+    val appContext = context.applicationContext
+    val locked = busy || importing || saving
+
+    LaunchedEffect(currentModel) {
+        val provider = if (currentModel.isBlank()) {
+            null
+        } else {
+            runCatching { ModelRef.parse(currentModel).providerID }.getOrNull()
+        }
+        val loaded = withContext(Dispatchers.IO) {
+            runCatching { ConfigStore.readProviderKey(appContext, provider) }.getOrNull()
+        }
+        if (loaded != null) keyDraft = loaded
+    }
 
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
@@ -684,7 +721,7 @@ private fun SettingsDialog(
     }
 
     AlertDialog(
-        onDismissRequest = { if (!importing) onDismiss() },
+        onDismissRequest = { if (!importing && !saving) onDismiss() },
         containerColor = PonecodeColors.Surface,
         title = { Text(text = "Pengaturan", style = MaterialTheme.typography.titleLarge) },
         text = {
@@ -764,7 +801,7 @@ private fun SettingsDialog(
                 )
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    text = "Kunci disimpan di perangkat ini dan diteruskan ke server sesuai provider (anthropic, openai, google, openrouter, groq, deepseek, xai, mistral). Tanpa API key, balasan model akan gagal.",
+                    text = "Kunci dibaca dari dan disimpan ke opencode.json untuk provider model yang dipilih, lalu tetap diteruskan ke server sebagai environment key. Tanpa API key, balasan model akan gagal.",
                     style = MaterialTheme.typography.labelSmall,
                     color = PonecodeColors.Muted,
                 )
@@ -775,7 +812,7 @@ private fun SettingsDialog(
                 SectionLabel("Konfigurasi OpenCode")
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "Impor file opencode.json atau .jsonc. Isi file menggantikan konfigurasi global server. Jika ada, model dan default_agent dipakai sebagai pilihan awal.",
+                    text = "Impor file opencode.json atau .jsonc. Isi file menggantikan konfigurasi global server. Jika ada, model, default_agent, dan API key provider model tersebut dipakai sebagai pilihan awal.",
                     style = MaterialTheme.typography.labelSmall,
                     color = PonecodeColors.Muted,
                 )
@@ -824,25 +861,44 @@ private fun SettingsDialog(
             TextButton(
                 onClick = {
                     val model = modelDraft.trim()
-                    val refError = if (model.isEmpty()) {
+                    val key = keyDraft.trim()
+                    val modelResult = if (model.isEmpty()) {
                         null
                     } else {
-                        runCatching { ModelRef.parse(model) }.exceptionOrNull()?.message
+                        runCatching { ModelRef.parse(model) }
                     }
+                    val refError = modelResult?.exceptionOrNull()?.message
                     if (refError != null) {
                         saveError = refError
+                    } else if (key.isNotEmpty() && modelResult == null) {
+                        saveError = "Pilih model sebelum menyimpan API key"
                     } else {
                         saveError = null
-                        onSave(model, agentDraft.trim(), keyDraft.trim())
+                        saving = true
+                        scope.launch {
+                            val result = withContext(Dispatchers.IO) {
+                                runCatching {
+                                    if (modelResult != null) {
+                                        ConfigStore.saveProviderKey(appContext, modelResult.getOrThrow().providerID, key)
+                                    }
+                                }
+                            }
+                            saving = false
+                            result.onSuccess {
+                                onSave(model, agentDraft.trim(), key)
+                            }.onFailure {
+                                saveError = "API key gagal disimpan ke opencode.json: ${it.message ?: it.javaClass.simpleName}"
+                            }
+                        }
                     }
                 },
                 enabled = !locked,
             ) {
-                Text(text = "Simpan", style = MaterialTheme.typography.labelLarge)
+                Text(text = if (saving) "Menyimpan..." else "Simpan", style = MaterialTheme.typography.labelLarge)
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss, enabled = !importing) {
+            TextButton(onClick = onDismiss, enabled = !importing && !saving) {
                 Text(text = "Batal", style = MaterialTheme.typography.labelLarge)
             }
         },
@@ -854,9 +910,15 @@ private fun SettingsDialog(
             loading = optionsLoading && models.isEmpty(),
             error = if (models.isEmpty()) optionsError else null,
             onRefresh = onRefreshOptions,
-            onSelect = {
-                modelDraft = it.ref
+            onSelect = { option ->
+                modelDraft = option.ref
                 modelPickerOpen = false
+                scope.launch {
+                    val loaded = withContext(Dispatchers.IO) {
+                        runCatching { ConfigStore.readProviderKey(appContext, option.providerID) }.getOrNull()
+                    }
+                    keyDraft = loaded.orEmpty()
+                }
             },
             onDismiss = { modelPickerOpen = false },
         )

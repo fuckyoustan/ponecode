@@ -2,6 +2,7 @@ package dev.ponecode.app
 
 import android.content.Context
 import android.net.Uri
+import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
@@ -31,6 +32,24 @@ object ConfigStore {
         return String(bytes, Charsets.UTF_8)
     }
 
+    fun readProviderKey(context: Context, providerID: String?): String? {
+        val info = readConfigObject(context) ?: return null
+        if (!providerID.isNullOrBlank()) return ConfigImporter.extractProviderKey(info, providerID)
+        return ConfigImporter.extractSingleProviderKey(info)?.apiKey
+    }
+
+    fun saveProviderKey(context: Context, providerID: String, apiKey: String) {
+        val target = globalConfigFile(context)
+        val info = if (target.isFile) {
+            val text = target.readText(Charsets.UTF_8)
+            if (text.isBlank()) JSONObject() else ConfigImporter.parseObject(text)
+        } else {
+            JSONObject()
+        }
+        val updated = ConfigImporter.withProviderKey(info, providerID, apiKey)
+        save(context, updated.toString(2))
+    }
+
     fun save(context: Context, normalized: String) {
         val target = globalConfigFile(context)
         val dir = target.parentFile ?: throw IOException("Folder konfigurasi tidak ditemukan")
@@ -43,5 +62,13 @@ object ConfigStore {
             if (temp.exists()) temp.delete()
         }
         File(dir, "opencode.jsonc").delete()
+    }
+
+    private fun readConfigObject(context: Context): JSONObject? {
+        val file = globalConfigFile(context)
+        if (!file.isFile) return null
+        val text = file.readText(Charsets.UTF_8)
+        if (text.isBlank()) return null
+        return ConfigImporter.parseObject(text)
     }
 }
