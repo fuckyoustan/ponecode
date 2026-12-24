@@ -15,7 +15,7 @@ Native Android chat client for a local OpenCode server. The app carries its own 
 - `server/src/main.mjs`: starts the OpenCode server with app-private database, config, and workspace directories.
 - `android/`: Kotlin and Jetpack Compose app.
 - `scripts/prepare_termux_node.py`: resolves Termux package dependencies, stages the runtime as Android JNI libraries, and patches ELF sonames and run paths.
-- `.github/workflows/ci.yml`: server smoke test on Node 24 plus debug APK build.
+- `.github/workflows/ci.yml`: server smoke test on Node 24, debug APK build, and emulator smoke test.
 
 ## Builds
 
@@ -24,11 +24,12 @@ All builds and checks run in GitHub Actions. No local Android SDK or Node instal
 The workflow runs on every push to `main`:
 
 - `server-smoke`: boots the server launcher on Node 24, waits for `GET /api/info` to return 200 with Basic auth, then creates a session.
-- `android-build`: packs the server bundle, stages the arm64 Termux Node runtime, assembles `app-debug.apk`, and uploads it as the `ponecode-debug-apk` artifact.
+- `android-build`: packs the server bundle, stages the Termux Node runtime for arm64-v8a and x86_64, assembles `app-debug.apk`, and uploads it as the `ponecode-debug-apk` artifact.
+- `android-smoke`: installs the debug APK on an x86_64 Android 34 emulator, waits for the app to start its bundled Node runtime and OpenCode server, probes `/api/info`, creates a session, and checks the main screen text.
 
 ## Current limitations
 
-- The APK includes an arm64-v8a runtime only.
+- The APK includes arm64-v8a and x86_64 runtimes. The arm64-v8a libs are for physical devices; x86_64 is included for emulator verification.
 - The app must stay in the foreground for the embedded server to keep running.
 - Native terminals (PTY) and file watchers are disabled in this prototype.
 - Chat replies need a valid model reference and matching provider API key, entered under `Atur`.
